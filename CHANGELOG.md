@@ -5,6 +5,17 @@ in brackets the `#AutoIt3Wrapper_Res_Fileversion` (shown in the tray menu
 and the log). The open items and ideas are kept in the roadmap
 (README.txt, section 16).
 
+## v83 (1.0.0.65)
+- Notifications that could not be sent (e.g. no internet connection) are
+  retried after 2 and 10 minutes over the channels that failed.
+- An "OK again" message whose problem message never arrived now says so
+  and repeats what the problem was and since when.
+- More errors are reported: no connection to the mail server, STARTTLS
+  refused, device without a valid access token, connection limit reached
+  (as "Repeated errors"), and a listener port that cannot be opened (at
+  once). "Token renewal failed" names an expired client secret as the
+  likely cause of "invalid_client".
+
 ## v82 (1.0.0.64)
 - Version info of the .exe: description, product name and version,
   company and copyright are now the program's own (before: the AutoIt

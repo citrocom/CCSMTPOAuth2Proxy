@@ -1,9 +1,9 @@
 ﻿#NoTrayIcon
 #Region ;**** Directives created by AutoIt3Wrapper_GUI ****
 #AutoIt3Wrapper_Icon=icons\default.ico
-#AutoIt3Wrapper_Res_Fileversion=1.0.0.64
+#AutoIt3Wrapper_Res_Fileversion=1.0.0.65
 #AutoIt3Wrapper_Res_Fileversion_AutoIncrement=y
-#AutoIt3Wrapper_Res_ProductVersion=1.0.0.64
+#AutoIt3Wrapper_Res_ProductVersion=1.0.0.65
 #AutoIt3Wrapper_Res_Description=CCSMTPOAuth2Proxy - SMTP-to-OAuth2 proxy
 #AutoIt3Wrapper_Res_ProductName=CCSMTPOAuth2Proxy
 #AutoIt3Wrapper_Res_CompanyName=CITRO Computer
@@ -357,6 +357,12 @@ Global $g_oNotifyProcs = ObjCreate("Scripting.Dictionary")     ; PID (String) ->
 Global $g_oNotifyDone = ObjCreate("Scripting.Dictionary")      ; PID (String) -> collected output of a finished test job
 Global $g_oNotifyErrTimes = ObjCreate("Scripting.Dictionary")  ; account -> "|"-separated Unix times of recent errors
 Global $g_hNotifyLastTick = 0
+; AB1 (v83): delivery tracking and retries
+Global $g_oNotifyActiveInfo = ObjCreate("Scripting.Dictionary") ; "event|account" -> dictionary: Since (time text), Text, Delivered (bool), Reason (last failure)
+Global $g_oNotifyRetries = ObjCreate("Scripting.Dictionary")    ; retry id -> dictionary: Due (TimerInit), DelayMs, Event, Title, Account, Text, Channels, Priority, Try, Key
+Global $g_iNotifyRetrySeq = 0
+Global $g_bShuttingDown = False      ; set by _Shutdown() - no new retries then
+Global Const $NOTIFY_MAX_TRIES = 3   ; first attempt + 2 retries (after 2 and 10 minutes)
 Global $g_hHeartbeatTimer = 0         ; 0 = ping at the next tick
 Global $g_sLastComError = ""          ; description of the last COM error (_ComErrorHandler())
 ; Webhook templates (placeholders: see __NotifyFill()). JSON on one line.
@@ -1531,6 +1537,7 @@ EndFunc   ;==>_SaveGeneralSettings
 ; Returns     : (nothing)
 ; ============================================================================
 Func _Shutdown()
+	$g_bShuttingDown = True ; AB1: no notification retries any more
 	_SaveGeneralSettings()
 	_NotifyEvent("stop", "", "The proxy was ended (Exit in the tray menu).") ; E1
 
@@ -1895,6 +1902,12 @@ Func _StartAllListeners()
 
 		If $iSock = -1 Then
 			LogFile("Error: SMTP listener " & $sKey & " could not open port " & $oL.Item("LocalPort") & " (already in use?).")
+			_StatsNoteError("port " & $oL.Item("LocalPort") & " could not be opened")
+			; AB2: reported at once (not only after 3 errors) - devices of this
+			; account cannot connect at all until this is solved
+			_NotifyEvent("errors", $oL.Item("Account").Item("Username"), "The local SMTP port " & $oL.Item("LocalAddress") & ":" & _
+					$oL.Item("LocalPort") & " could not be opened (already in use by another program?) - devices using this " & _
+					"account cannot connect.")
 		Else
 			$oL.Item("Socket") = $iSock
 			LogFile("SMTP listener started: " & $sKey & " (" & $oL.Item("LocalAddress") & ":" & $oL.Item("LocalPort") & _
@@ -1946,6 +1959,7 @@ Func _AcceptNewConnections()
 				LogFile("Warning: connection from " & $sRefusedPeer & " on " & $aKeys[$i] & " refused - the limit of " & $g_iMaxConnections & _
 						" simultaneous connections (MaxConnections) is reached. Refused since the last such line: " & $g_iRejectedSinceLog & ".")
 				_StatsNoteError("connection limit reached")
+				_NotifyCountError("", "connection limit reached - a device was turned away (MaxConnections)") ; AB2
 				$g_hLastRejectLog = TimerInit()
 				$g_iRejectedSinceLog = 0
 			EndIf
@@ -2751,6 +2765,7 @@ Func _PumpConnection($oConn, ByRef $bAnyActivity)
 	If Not ProcessExists($iPID) Then
 		_CollectHelperStderr($oConn) ; F3: whatever the helper wrote to stderr before it ended
 		LogFile("Upstream process has ended - closing connection.")
+		_NotifyCountError(__ConnAccountName($oConn), "no connection to the mail server (the helper ended - mail server not reachable or closed the connection)") ; AB2
 		_CloseConnection($oConn, "the upstream helper process (PowerShell) ended - the real mail server closed its connection or could not be reached (details: the ""Helper error"" lines above; all helper lines at LogLevel 6)")
 		Return
 	EndIf
@@ -3480,6 +3495,7 @@ Func _OnServerLine($oConn, $sLine)
 				_UpstreamWriteLine($oConn, $oConn.Item("EhloCommand"))
 			Else
 				_ClientSend($oConn, $sLine & @CRLF)
+				_NotifyCountError(__ConnAccountName($oConn), "the mail server refused STARTTLS: " & StringLeft($sLine, 100)) ; AB2
 				_CloseConnection($oConn, "the real server refused STARTTLS: " & StringLeft($sLine, 100))
 			EndIf
 
@@ -3510,6 +3526,7 @@ Func _OnServerLine($oConn, $sLine)
 					; then _CloseConnection()" pattern already used above for
 					; a rejected STARTTLS.
 					_ClientSend($oConn, "535 5.7.8 Authentication credentials invalid (no token available)." & @CRLF)
+					_NotifyCountError(__ConnAccountName($oConn), "a device could not send: no valid access token (renewal failed or a new sign-in is required)") ; AB2
 					_CloseConnection($oConn, "no OAuth2 access token available (refresh failed or a new sign-in is required)")
 					Return
 				EndIf
@@ -4775,7 +4792,10 @@ Func _Auth_RefreshToken($oAcc, $sTrigger = "on demand")
 					"e.g. revoked, expired or the password was changed). Devices using this account cannot send e-mail until " & _
 					"someone signs in again via the tray menu.")
 		Else
-			__NotifyRefreshFailed($oAcc, "HTTP " & $iStatus & StringStripWS(" " & $sErrCode, 2))
+			Local $sWhy = "HTTP " & $iStatus & StringStripWS(" " & $sErrCode, 2)
+			; AB2: the most common lasting cause - an expired client secret
+			If $sErrCode = "invalid_client" Then $sWhy &= " - the client secret of the app registration has probably expired"
+			__NotifyRefreshFailed($oAcc, $sWhy)
 		EndIf
 		Return False
 	EndIf
@@ -5024,6 +5044,9 @@ EndFunc   ;==>_BuildLocalRedirectUri
 ;      and writes them into the one log ("Notification [...]: ..."). It also
 ;      starts the heartbeat ping every HeartbeatIntervalMin minutes - only
 ;      while the main loop really runs, so a hanging proxy stops pinging.
+;   4a. AB1 (v83): channels that fail (e.g. no internet connection) are
+;      retried after 2 and 10 minutes (__NotifyEvaluateResult(),
+;      __NotifyScheduleRetry()).
 ;   5. _NotifyResolved() sends an "OK again" message when a problem that
 ;      was reported earlier is gone (switchable: AllClear).
 ; Events and where they come from:
@@ -5032,9 +5055,12 @@ EndFunc   ;==>_BuildLocalRedirectUri
 ;   refreshfail - _Auth_RefreshToken(): renewal failed twice in a row (one
 ;                 failure alone is often just a short hiccup at the provider)
 ;   refused     - _SniffServerData(): the real server did not accept an e-mail
-;   errors      - _NotifyCountError(): 3 server errors for one account within
-;                 15 minutes (_NoteServerLine(), _SniffServerData(), sign-in
-;                 not answered)
+;   errors      - _NotifyCountError(): 3 errors for one account within 15
+;                 minutes (_NoteServerLine(), _SniffServerData(), sign-in not
+;                 answered; AB2 (v83): mail server not reachable, STARTTLS
+;                 refused, no access token for a device, connection limit),
+;                 and at once when a listener port cannot be opened
+;                 (_StartAllListeners())
 ;   loopblock   - _CheckLoopGap(): nothing relayed for at least LoopBlockSec
 ;                 seconds (not for a standby of the PC)
 ;   start/stop  - _Main() / _Shutdown() (one switch for both: StartStop)
@@ -5163,7 +5189,19 @@ Func _NotifyEvent($sEvent, $sAccount, $sText)
 
 	Local $sKey = $sEvent & "|" & $sAccount
 	Local $bProblem = __NotifyIsProblem($sEvent)
-	If $bProblem Then $g_oNotifyActive.Item($sKey) = __NotifyTitle($sEvent)
+	If $bProblem Then
+		$g_oNotifyActive.Item($sKey) = __NotifyTitle($sEvent)
+		; AB1: remember when the problem began and what it was, so that an
+		; "OK again" can still say so if the problem message never arrived
+		If Not $g_oNotifyActiveInfo.Exists($sKey) Then
+			Local $oInfo = ObjCreate("Scripting.Dictionary")
+			$oInfo.Item("Since") = @YEAR & "-" & @MON & "-" & @MDAY & " " & @HOUR & ":" & @MIN
+			$oInfo.Item("Delivered") = False
+			$oInfo.Item("Reason") = ""
+			$g_oNotifyActiveInfo.Item($sKey) = $oInfo
+		EndIf
+		$g_oNotifyActiveInfo.Item($sKey).Item("Text") = $sText
+	EndIf
 	If $g_iNotifyMinIntervalMin > 0 And $g_oNotifyLastSent.Exists($sKey) Then
 		If TimerDiff($g_oNotifyLastSent.Item($sKey)) < $g_iNotifyMinIntervalMin * 60000 Then
 			LogFile("Notification not sent (the same one went out less than " & $g_iNotifyMinIntervalMin & " min ago): " & _
@@ -5175,7 +5213,9 @@ Func _NotifyEvent($sEvent, $sAccount, $sText)
 
 	Local $sPriority = "default"
 	If $bProblem Or $sEvent = "loopblock" Then $sPriority = "high"
-	Return (__NotifyQueue($sEvent, __NotifyTitle($sEvent), $sAccount, $sText, $sChannels, $sPriority, False) > 0)
+	Local $sProblemKey = ""
+	If $bProblem Then $sProblemKey = $sKey
+	Return (__NotifyQueue($sEvent, __NotifyTitle($sEvent), $sAccount, $sText, $sChannels, $sPriority, False, 0, 1, $sProblemKey) > 0)
 EndFunc   ;==>_NotifyEvent
 
 ; ============================================================================
@@ -5187,6 +5227,13 @@ EndFunc   ;==>_NotifyEvent
 ;               reported at once again, without the rate limit) and - if
 ;               AllClear is on - an "OK again: ..." message is sent. If no
 ;               such problem was open, nothing happens (cheap: one lookup).
+;               AB1 (v83): if the message about the problem itself never
+;               arrived (every channel failed, e.g. because the internet
+;               connection was down at the same time - which is often the
+;               very cause of the problem), the "OK again" message says so
+;               and repeats what the problem was and since when. Retries
+;               of the problem message still pending are dropped - after
+;               the all-clear they would only confuse.
 ; Parameters  : $sEvent   - The problem's event code.
 ;               $sAccount - Account ("" = none).
 ;               $sDetail  - Text of the all-clear message.
@@ -5198,10 +5245,23 @@ Func _NotifyResolved($sEvent, $sAccount, $sDetail)
 	Local $sTitle = $g_oNotifyActive.Item($sKey)
 	$g_oNotifyActive.Remove($sKey)
 	If $g_oNotifyLastSent.Exists($sKey) Then $g_oNotifyLastSent.Remove($sKey)
+	__NotifyDropRetries($sKey)
+	Local $sNote = ""
+	If $g_oNotifyActiveInfo.Exists($sKey) Then
+		Local $oInfo = $g_oNotifyActiveInfo.Item($sKey)
+		If Not $oInfo.Item("Delivered") Then
+			$sNote = " (The message about this problem could not be delivered at the time"
+			If $oInfo.Item("Reason") <> "" Then $sNote &= " - " & $oInfo.Item("Reason")
+			$sNote &= ". The problem had existed since " & $oInfo.Item("Since") & ": " & $oInfo.Item("Text") & ")"
+		EndIf
+		$g_oNotifyActiveInfo.Remove($sKey)
+	EndIf
 	If Not $g_bNotifyAllClear Then Return
 	Local $sChannels = __NotifyChannelList()
 	If $sChannels = "" Then Return
-	__NotifyQueue("clear_" & $sEvent, "OK again: " & $sTitle, $sAccount, $sDetail, $sChannels, "default", False)
+	If $sNote <> "" Then LogFile("Note: the message about """ & $sTitle & """" & __NotifyAccountSuffix($sAccount) & _
+			" was never delivered - the ""OK again"" message includes what the problem was.")
+	__NotifyQueue("clear_" & $sEvent, "OK again: " & $sTitle, $sAccount, $sDetail & $sNote, $sChannels, "default", False, 0, 1, "")
 EndFunc   ;==>_NotifyResolved
 
 ; ============================================================================
@@ -5288,12 +5348,19 @@ EndFunc   ;==>__NotifyOneLine
 ;                              the caller (test buttons, $g_oNotifyDone).
 ;               $oCfg        - Channel settings (0 = the saved ones; the
 ;                              dialog passes the values being edited).
+;               $iTry        - AB1: attempt number (1 = first; retries are
+;                              queued by __NotifyScheduleRetry()).
+;               $sProblemKey - AB1: "event|account" of a problem message
+;                              (its delivery is recorded for the all-clear),
+;                              "" for all other messages.
 ; Returns     : PID of the sender process, 0 if it could not be started.
 ; ============================================================================
-Func __NotifyQueue($sEvent, $sTitle, $sAccount, $sText, $sChannels, $sPriority, $bKeepOutput, $oCfg = 0)
+Func __NotifyQueue($sEvent, $sTitle, $sAccount, $sText, $sChannels, $sPriority, $bKeepOutput, $oCfg = 0, $iTry = 1, $sProblemKey = "")
 	If $g_oNotifyProcs.Count >= 10 Then
 		LogFile("Notification error: " & $g_oNotifyProcs.Count & " notification processes are still running - """ & _
 				$sTitle & """ was not sent.")
+		If Not $bKeepOutput Then __NotifyScheduleRetry($sEvent, $sTitle, $sAccount, $sText, $sChannels, $sPriority, $iTry, $sProblemKey, _
+				"too many notification processes")
 		Return 0
 	EndIf
 	If Not IsObj($oCfg) Then $oCfg = __NotifyCurrentConfig()
@@ -5319,6 +5386,8 @@ Func __NotifyQueue($sEvent, $sTitle, $sAccount, $sText, $sChannels, $sPriority, 
 	Local $hFile = FileOpen($sJobFile, 2 + 128) ; overwrite, UTF-8 with BOM
 	If $hFile = -1 Then
 		LogFile("Notification error: the job file " & $sJobFile & " could not be written - """ & $sTitle & """ was not sent.")
+		If Not $bKeepOutput Then __NotifyScheduleRetry($sEvent, $sTitle, $sAccount, $sText, $sChannels, $sPriority, $iTry, $sProblemKey, _
+				"job file not writable")
 		Return 0
 	EndIf
 	FileWrite($hFile, $sJob)
@@ -5330,6 +5399,8 @@ Func __NotifyQueue($sEvent, $sTitle, $sAccount, $sText, $sChannels, $sPriority, 
 	If $iPID = 0 Then
 		FileDelete($sJobFile)
 		LogFile("Notification error: the sending process could not be started (" & $sCmd & ") - """ & $sTitle & """ was not sent.")
+		If Not $bKeepOutput Then __NotifyScheduleRetry($sEvent, $sTitle, $sAccount, $sText, $sChannels, $sPriority, $iTry, $sProblemKey, _
+				"sending process not started")
 		Return 0
 	EndIf
 
@@ -5340,13 +5411,25 @@ Func __NotifyQueue($sEvent, $sTitle, $sAccount, $sText, $sChannels, $sPriority, 
 	$oP.Item("Buf") = ""
 	$oP.Item("Out") = ""
 	$oP.Item("Keep") = $bKeepOutput
+	; AB1: everything needed to retry the channels that fail
+	$oP.Item("Title") = $sTitle
+	$oP.Item("Account") = $sAccount
+	$oP.Item("Text") = $sText
+	$oP.Item("Channels") = $sChannels
+	$oP.Item("Priority") = $sPriority
+	$oP.Item("Try") = $iTry
+	$oP.Item("ProblemKey") = $sProblemKey
+	$oP.Item("OkChannels") = "|"
+	$oP.Item("LastError") = ""
 	$g_oNotifyProcs.Item(String($iPID)) = $oP
 
 	Local $iLevel = 0
 	If $sEvent = "heartbeat" Then $iLevel = 6
 	Local $sWhat = $sTitle & __NotifyAccountSuffix($sAccount)
 	If $sText <> "" Then $sWhat &= " - " & $sText
-	LogFile("Notification queued (" & $sChannels & ", PID " & $iPID & "): " & $sWhat, $iLevel)
+	Local $sTryText = ""
+	If $iTry > 1 Then $sTryText = ", attempt " & $iTry & " of " & $NOTIFY_MAX_TRIES
+	LogFile("Notification queued (" & $sChannels & ", PID " & $iPID & $sTryText & "): " & $sWhat, $iLevel)
 	Return $iPID
 EndFunc   ;==>__NotifyQueue
 
@@ -5355,8 +5438,10 @@ EndFunc   ;==>__NotifyQueue
 ; ----------------------------------------------------------------------------
 ; Description : Called on every _ServiceConnections() pass (does real work
 ;               at most every 250 ms): starts the heartbeat ping when it is
-;               due, and collects the result lines of running sender
-;               processes into the log (__NotifyDrainProc()).
+;               due, starts retries of failed notifications when they are
+;               due (AB1, __NotifyRunDueRetries()), and collects the result
+;               lines of running sender processes into the log
+;               (__NotifyDrainProc()).
 ; Parameters  : (none)
 ; Returns     : (nothing)
 ; ============================================================================
@@ -5370,6 +5455,8 @@ Func _NotifyTick()
 			If Not __NotifyHeartbeatRunning() Then __NotifyQueue("heartbeat", "Heartbeat", "", "", "heartbeat", "default", False)
 		EndIf
 	EndIf
+
+	If $g_oNotifyRetries.Count > 0 Then __NotifyRunDueRetries() ; AB1
 
 	If $g_oNotifyProcs.Count = 0 Then Return
 	Local $aPids = $g_oNotifyProcs.Keys()
@@ -5394,7 +5481,8 @@ EndFunc   ;==>__NotifyHeartbeatRunning
 ; ----------------------------------------------------------------------------
 ; Description : Reads what a sender process has written to stderr, writes
 ;               every complete line into the log (__NotifyLogLine()) and
-;               cleans up once the process has ended. A process still
+;               cleans up once the process has ended (AB1: then evaluates
+;               which channels worked - __NotifyEvaluateResult()). A process still
 ;               running after 180 s is ended (every channel has its own
 ;               timeouts - at most 50 s per HTTP channel, 30 s for the
 ;               command - so this only catches the unexpected).
@@ -5434,7 +5522,11 @@ Func __NotifyDrainProc($sPid)
 		__NotifyLogLine($oP, "ERR|the sending process did not finish within 180 s and was ended.")
 	EndIf
 	StdioClose($iPID)
-	If $oP.Item("Keep") Then $g_oNotifyDone.Item($sPid) = $oP.Item("Out")
+	If $oP.Item("Keep") Then
+		$g_oNotifyDone.Item($sPid) = $oP.Item("Out")
+	Else
+		__NotifyEvaluateResult($oP) ; AB1: record delivery, retry failed channels
+	EndIf
 	$g_oNotifyProcs.Remove($sPid)
 EndFunc   ;==>__NotifyDrainProc
 
@@ -5461,8 +5553,126 @@ Func __NotifyLogLine($oP, $sLine)
 			LogFile("Notification error [" & $oP.Item("Prefix") & "]: " & $sMsg)
 			_StatsNoteError("notification failed")
 			$oP.Item("Out") = $oP.Item("Out") & "ERROR - " & $sMsg & @CRLF
+			If $oP.Exists("LastError") Then $oP.Item("LastError") = StringLeft($sMsg, 160)
 	EndSwitch
+	; AB1: a result line starts with its channel ("ntfy: sent to ...") -
+	; remember which channels worked
+	If $sKind <> "ERR" And $oP.Exists("OkChannels") Then
+		Local $aCh = StringRegExp($sMsg, "^([a-z_]+):", 1)
+		If Not @error Then $oP.Item("OkChannels") = $oP.Item("OkChannels") & $aCh[0] & "|"
+	EndIf
 EndFunc   ;==>__NotifyLogLine
+
+; ============================================================================
+; __NotifyEvaluateResult
+; ----------------------------------------------------------------------------
+; Description : AB1 (v83): after a sender process has ended - which of its
+;               channels reported success? For a problem message, one
+;               working channel counts as "delivered" (recorded for the
+;               all-clear, see _NotifyResolved()). Channels that failed
+;               (no success line, e.g. no internet connection, timeout) are
+;               retried after 2 and 10 minutes (__NotifyScheduleRetry()) -
+;               not the heartbeat (its next ping comes anyway).
+; Parameters  : $oP - The process dictionary (see __NotifyQueue()).
+; Returns     : (nothing)
+; ============================================================================
+Func __NotifyEvaluateResult($oP)
+	If $oP.Item("Event") = "heartbeat" Then Return
+	Local $aCh = StringSplit($oP.Item("Channels"), ",")
+	Local $sFailed = "", $bAnyOk = False, $i = 0
+	For $i = 1 To $aCh[0]
+		If $aCh[$i] = "" Then ContinueLoop
+		If StringInStr($oP.Item("OkChannels"), "|" & $aCh[$i] & "|") Then
+			$bAnyOk = True
+		Else
+			$sFailed &= "," & $aCh[$i]
+		EndIf
+	Next
+	$sFailed = StringTrimLeft($sFailed, 1)
+	Local $sKey = $oP.Item("ProblemKey")
+	If $sKey <> "" And $g_oNotifyActiveInfo.Exists($sKey) Then
+		If $bAnyOk Then
+			$g_oNotifyActiveInfo.Item($sKey).Item("Delivered") = True
+		ElseIf $oP.Item("LastError") <> "" Then
+			$g_oNotifyActiveInfo.Item($sKey).Item("Reason") = $oP.Item("LastError")
+		EndIf
+	EndIf
+	If $sFailed = "" Then Return
+	Local $sReason = $oP.Item("LastError")
+	If $sReason = "" Then $sReason = "no result from the sending process"
+	__NotifyScheduleRetry($oP.Item("Event"), $oP.Item("Title"), $oP.Item("Account"), $oP.Item("Text"), $sFailed, _
+			$oP.Item("Priority"), $oP.Item("Try"), $sKey, $sReason)
+EndFunc   ;==>__NotifyEvaluateResult
+
+; ============================================================================
+; __NotifyScheduleRetry
+; ----------------------------------------------------------------------------
+; Description : AB1: puts a notification whose sending failed back in line
+;               for another attempt over the failed channels - after 2
+;               minutes, then after 10 minutes; after $NOTIFY_MAX_TRIES
+;               attempts it is given up (logged). Runs in the main program
+;               (nothing waits; _NotifyTick() starts it when it is due).
+;               Not used for test messages and heartbeat pings.
+; Parameters  : Content of the message as for __NotifyQueue(), $iTry = the
+;               attempt that failed, $sReason = why (for the log).
+; Returns     : (nothing)
+; ============================================================================
+Func __NotifyScheduleRetry($sEvent, $sTitle, $sAccount, $sText, $sChannels, $sPriority, $iTry, $sProblemKey, $sReason)
+	If $sEvent = "heartbeat" Or $sEvent = "test" Then Return
+	If $iTry >= $NOTIFY_MAX_TRIES Then
+		LogFile("Notification error: """ & $sTitle & """" & __NotifyAccountSuffix($sAccount) & " could not be sent via " & _
+				$sChannels & " after " & $iTry & " attempts - given up (" & $sReason & ").")
+		Return
+	EndIf
+	; the program is ending - a retry would never run
+	If $g_bShuttingDown Then Return
+	Local $iDelayMin = 2
+	If $iTry >= 2 Then $iDelayMin = 10
+	Local $oR = ObjCreate("Scripting.Dictionary")
+	$oR.Item("Due") = TimerInit()
+	$oR.Item("DelayMs") = $iDelayMin * 60000
+	$oR.Item("Event") = $sEvent
+	$oR.Item("Title") = $sTitle
+	$oR.Item("Account") = $sAccount
+	$oR.Item("Text") = $sText
+	$oR.Item("Channels") = $sChannels
+	$oR.Item("Priority") = $sPriority
+	$oR.Item("Try") = $iTry + 1
+	$oR.Item("Key") = $sProblemKey
+	$g_iNotifyRetrySeq += 1
+	$g_oNotifyRetries.Item(String($g_iNotifyRetrySeq)) = $oR
+	LogFile("Notification """ & $sTitle & """" & __NotifyAccountSuffix($sAccount) & " will be sent again via " & $sChannels & _
+			" in " & $iDelayMin & " min (attempt " & ($iTry + 1) & " of " & $NOTIFY_MAX_TRIES & "; " & $sReason & ").")
+EndFunc   ;==>__NotifyScheduleRetry
+
+; AB1: starts the retries that are due. A retry of a problem message whose
+; problem has meanwhile been resolved is dropped by _NotifyResolved().
+Func __NotifyRunDueRetries()
+	Local $aIds = $g_oNotifyRetries.Keys()
+	Local $i = 0
+	For $i = 0 To UBound($aIds) - 1
+		Local $oR = $g_oNotifyRetries.Item($aIds[$i])
+		If TimerDiff($oR.Item("Due")) < $oR.Item("DelayMs") Then ContinueLoop
+		$g_oNotifyRetries.Remove($aIds[$i])
+		__NotifyQueue($oR.Item("Event"), $oR.Item("Title"), $oR.Item("Account"), $oR.Item("Text"), $oR.Item("Channels"), _
+				$oR.Item("Priority"), False, 0, $oR.Item("Try"), $oR.Item("Key"))
+	Next
+EndFunc   ;==>__NotifyRunDueRetries
+
+; AB1: drops pending retries of a problem message (called when the problem
+; is resolved - see _NotifyResolved()).
+Func __NotifyDropRetries($sProblemKey)
+	If $sProblemKey = "" Or $g_oNotifyRetries.Count = 0 Then Return
+	Local $aIds = $g_oNotifyRetries.Keys()
+	Local $i = 0
+	For $i = 0 To UBound($aIds) - 1
+		If $g_oNotifyRetries.Item($aIds[$i]).Item("Key") = $sProblemKey Then
+			LogFile("Notification retry dropped: """ & $g_oNotifyRetries.Item($aIds[$i]).Item("Title") & """ - the problem is " & _
+					"resolved meanwhile.", 6)
+			$g_oNotifyRetries.Remove($aIds[$i])
+		EndIf
+	Next
+EndFunc   ;==>__NotifyDropRetries
 
 ; ============================================================================
 ; _NotifyWaitAll

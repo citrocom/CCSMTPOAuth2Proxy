@@ -1224,9 +1224,17 @@ default):
                            (with sender, recipient, subject and the
                            server's reply - e.g. "Send As" not allowed,
                            section 9).
-  Repeated errors          Three error answers of the mail server (or
-                           sign-ins it did not answer) for the same
-                           account within 15 minutes.
+  Repeated errors          Three errors for the same account within 15
+                           minutes: error answers of the mail server,
+                           sign-ins it did not answer, no connection to
+                           the mail server at all, STARTTLS refused, a
+                           device that could not send because there was
+                           no valid access token, or devices turned away
+                           because the connection limit was reached.
+                           Reported AT ONCE (without waiting for three)
+                           when the local SMTP port of an account cannot
+                           be opened, e.g. because another program uses
+                           it - then no device can connect at all.
 
 "E-mail refused" and "Repeated errors" only count e-mail relayed for your
 devices and programs. The test e-mail (section 9) and "Test Connection"
@@ -1249,6 +1257,14 @@ account, which affects normal operation just the same.
 account is signed in again, the token was renewed, an e-mail was
 accepted), a short "OK again: ..." message follows, so you know the
 problem is solved. Can be switched off.
+
+If a message cannot be sent - for example because the internet connection
+is down, which is often the very reason for the problem - the proxy tries
+again after 2 and after 10 minutes (only over the channels that failed),
+then gives up; all of this is in the log. If the problem is solved before
+its message ever arrived, the "OK again" message says so and repeats what
+the problem was and since when ("The message about this problem could
+not be delivered at the time ... The problem had existed since ...").
 
 Rate limit: the same event for the same account is sent at most once in
 "Same message at most every" minutes (default 60, 0 = no limit), so a
