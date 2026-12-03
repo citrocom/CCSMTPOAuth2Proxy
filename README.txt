@@ -1164,7 +1164,9 @@ A note on proxies: the sign-in token is renewed via Windows' WinHTTP
 service, which does NOT use the proxy configured in your browser. If
 your network only reaches the internet through a proxy, the sign-in in
 the browser works but the token renewal fails ("Token refresh failed
-... HTTP 0" in the log). Show the current WinHTTP setting with
+... no answer from the sign-in service: no connection to the server could
+be established ..." in the log - up to version 1.0.0.65 this read "HTTP
+0"). Show the current WinHTTP setting with
 "netsh winhttp show proxy"; copy the browser's setting over (in an
 administrator command prompt) with "netsh winhttp import proxy
 source=ie", or set one with "netsh winhttp set proxy <host>:<port>".

@@ -5,6 +5,20 @@ in brackets the `#AutoIt3Wrapper_Res_Fileversion` (shown in the tray menu
 and the log). The open items and ideas are kept in the roadmap
 (README.txt, section 16).
 
+## v84 (1.0.0.66)
+- Fix (v83): the normal end of a session (QUIT, the mail server answers
+  221) was counted as "no connection to the mail server" - it could have
+  led to false "Repeated errors" messages. The log now calls it "normal
+  end of the session".
+- Readable network errors instead of "COM error 0x80020009 - Ausnahmefehler
+  aufgetreten" / "HTTP 0": e.g. "the server name could not be resolved
+  (DNS)", "no answer within the time limit (timeout)", "no connection to
+  the server could be established" - in the log, in "Token renewal
+  failed" and in the notification error lines.
+- A token request that got no answer at all is no longer explained as
+  "the provider answered slowly; nothing was wrong with this PC" but as a
+  probable internet outage.
+
 ## v83 (1.0.0.65)
 - Notifications that could not be sent (e.g. no internet connection) are
   retried after 2 and 10 minutes over the channels that failed.

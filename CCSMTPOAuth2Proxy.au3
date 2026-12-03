@@ -1,9 +1,9 @@
 ﻿#NoTrayIcon
 #Region ;**** Directives created by AutoIt3Wrapper_GUI ****
 #AutoIt3Wrapper_Icon=icons\default.ico
-#AutoIt3Wrapper_Res_Fileversion=1.0.0.65
+#AutoIt3Wrapper_Res_Fileversion=1.0.0.66
 #AutoIt3Wrapper_Res_Fileversion_AutoIncrement=y
-#AutoIt3Wrapper_Res_ProductVersion=1.0.0.65
+#AutoIt3Wrapper_Res_ProductVersion=1.0.0.66
 #AutoIt3Wrapper_Res_Description=CCSMTPOAuth2Proxy - SMTP-to-OAuth2 proxy
 #AutoIt3Wrapper_Res_ProductName=CCSMTPOAuth2Proxy
 #AutoIt3Wrapper_Res_CompanyName=CITRO Computer
@@ -365,6 +365,7 @@ Global $g_bShuttingDown = False      ; set by _Shutdown() - no new retries then
 Global Const $NOTIFY_MAX_TRIES = 3   ; first attempt + 2 retries (after 2 and 10 minutes)
 Global $g_hHeartbeatTimer = 0         ; 0 = ping at the next tick
 Global $g_sLastComError = ""          ; description of the last COM error (_ComErrorHandler())
+Global $g_sLastHttpError = ""         ; AC2 (v84): why the last _HttpPostForm() got no answer ("" = it got one)
 ; Webhook templates (placeholders: see __NotifyFill()). JSON on one line.
 Global Const $NOTIFY_TPL_ALL = '{"text":"{headline}: {message}","event":"{event}","title":"{title}","message":"{text}",' & _
 		'"account":"{account}","time":"{time}","host":"{host}","app":"{app}"}'
@@ -783,9 +784,17 @@ Func _CheckLoopGap()
 				Local $aHost = StringRegExp($g_sGapLongestOp, "(?i)https?://([^/ ]+)", 1)
 				Local $sHost = "the sign-in service"
 				If Not @error Then $sHost = $aHost[0]
-				$sWhat &= " That was the OAuth2 token request (normally the token refresh) - the provider's sign-in service (" & $sHost & _
-						") answered slowly (normally well under 1 s); nothing was wrong with this PC or the proxy. If this" & _
-						" happens often, check the provider's service status."
+				If $g_sLastHttpError <> "" Then
+					; AC3 (v84): it did not answer at all - most likely the
+					; internet connection (or DNS) was down at that moment
+					$sWhat &= " That was the OAuth2 token request (normally the token refresh), and it got NO answer from " & $sHost & _
+							" (" & $g_sLastHttpError & ") - most likely the internet connection of this PC or network was down" & _
+							" at that moment (the proxy waits up to HttpTimeoutMs for an answer)."
+				Else
+					$sWhat &= " That was the OAuth2 token request (normally the token refresh) - the provider's sign-in service (" & $sHost & _
+							") answered slowly (normally well under 1 s); nothing was wrong with this PC or the proxy. If this" & _
+							" happens often, check the provider's service status."
+				EndIf
 			EndIf
 		Else
 			; AutoIt pauses the whole script while its tray menu is open (the menu
@@ -2764,6 +2773,15 @@ Func _PumpConnection($oConn, ByRef $bAnyActivity)
 	Local $iPID = $oConn.Item("UpstreamPID")
 	If Not ProcessExists($iPID) Then
 		_CollectHelperStderr($oConn) ; F3: whatever the helper wrote to stderr before it ended
+		; AC1 (v84): after QUIT the mail server answers "221" and closes the
+		; connection, so the helper ends - that is the NORMAL end of a
+		; session, not an error (v83 counted it as one, which would have
+		; led to false "Repeated errors" messages).
+		If StringLeft($oConn.Item("LastServerLine"), 3) = "221" Then
+			LogFile("Upstream process has ended - closing connection (normal end of the session).", 6)
+			_CloseConnection($oConn, "normal end of the session (the client sent QUIT, the mail server answered 221 and closed its connection)")
+			Return
+		EndIf
 		LogFile("Upstream process has ended - closing connection.")
 		_NotifyCountError(__ConnAccountName($oConn), "no connection to the mail server (the helper ended - mail server not reachable or closed the connection)") ; AB2
 		_CloseConnection($oConn, "the upstream helper process (PowerShell) ended - the real mail server closed its connection or could not be reached (details: the ""Helper error"" lines above; all helper lines at LogLevel 6)")
@@ -4758,8 +4776,16 @@ Func _Auth_RefreshToken($oAcc, $sTrigger = "on demand")
 	Local $sResp = _HttpPostForm($oAcc.Item("TokenURL"), $sBody, $iStatus)
 
 	If $iStatus <> 200 Then
-		LogFile("Token refresh failed (" & $oAcc.Item("Username") & ") after " & _FormatDurationMs(Round(TimerDiff($hRefreshTimer))) & _
-				": HTTP " & $iStatus & " - " & $sResp)
+		; AC2: HTTP 0 = no answer at all - say why instead of "HTTP 0 - "
+		Local $sNoAnswer = ""
+		If $iStatus = 0 Then $sNoAnswer = "no answer from the sign-in service: " & $g_sLastHttpError
+		If $sNoAnswer <> "" Then
+			LogFile("Token refresh failed (" & $oAcc.Item("Username") & ") after " & _FormatDurationMs(Round(TimerDiff($hRefreshTimer))) & _
+					": " & $sNoAnswer)
+		Else
+			LogFile("Token refresh failed (" & $oAcc.Item("Username") & ") after " & _FormatDurationMs(Round(TimerDiff($hRefreshTimer))) & _
+					": HTTP " & $iStatus & " - " & $sResp)
+		EndIf
 				_StatsNoteError("token refresh failed (HTTP " & $iStatus & ")") ; E8
 		; C1: only "invalid_grant" means the refresh token itself is dead
 		; (revoked, expired, password changed, ...) - only then are the stored
@@ -4793,6 +4819,7 @@ Func _Auth_RefreshToken($oAcc, $sTrigger = "on demand")
 					"someone signs in again via the tray menu.")
 		Else
 			Local $sWhy = "HTTP " & $iStatus & StringStripWS(" " & $sErrCode, 2)
+			If $sNoAnswer <> "" Then $sWhy = $sNoAnswer
 			; AB2: the most common lasting cause - an expired client secret
 			If $sErrCode = "invalid_client" Then $sWhy &= " - the client secret of the app registration has probably expired"
 			__NotifyRefreshFailed($oAcc, $sWhy)
@@ -9893,10 +9920,55 @@ EndFunc   ;==>LogFile
 ;               effect)
 ; ============================================================================
 Func _ComErrorHandler($oError)
-	$g_sLastComError = $oError.windescription ; E1: for the result lines of the /notify process
-	LogFile("COM error: 0x" & Hex($oError.number, 8) & " - " & $oError.windescription)
+	; AC2 (v84): 0x80020009 ("Ausnahmefehler aufgetreten" / "Exception
+	; occurred") is only a wrapper - the real cause of a WinHTTP failure is
+	; in .retcode (e.g. 0x80072EE2 = timeout) and .description, so both are
+	; turned into a readable text (__ComErrorText()).
+	Local $sText = __ComErrorText($oError)
+	$g_sLastComError = $sText ; E1: for the result lines of the /notify process
+	LogFile("COM error: 0x" & Hex($oError.number, 8) & " - " & $sText)
 	SetError(1)
 EndFunc   ;==>_ComErrorHandler
+
+; ============================================================================
+; __ComErrorText
+; ----------------------------------------------------------------------------
+; Description : AC2 (v84): readable text for a COM error. For the WinHTTP
+;               errors that occur in practice (no internet connection,
+;               name not resolved, timeout, TLS problem) a plain English
+;               explanation plus the WinHTTP code; otherwise the error's
+;               own description (or windescription).
+; Parameters  : $oError - COM error object.
+; Returns     : The text.
+; ============================================================================
+Func __ComErrorText($oError)
+	Local $iRet = $oError.retcode
+	Local $sDesc = StringStripWS(StringRegExpReplace(String($oError.description), "[\r\n]+", " "), 3)
+	If $sDesc = "" Then $sDesc = StringStripWS(StringRegExpReplace(String($oError.windescription), "[\r\n]+", " "), 3)
+	Local $sPlain = ""
+	; WinHTTP errors arrive as HRESULT 0x8007xxxx (FACILITY_WIN32) with the code in the low word
+	If BitAND($iRet, 0xFFFF0000) = 0x80070000 Then
+		Local $iCode = BitAND($iRet, 0xFFFF)
+		Switch $iCode
+			Case 12002
+				$sPlain = "no answer within the time limit (timeout) - internet connection down or server not reachable"
+			Case 12007
+				$sPlain = "the server name could not be resolved (DNS) - internet connection down?"
+			Case 12029
+				$sPlain = "no connection to the server could be established - internet connection down or blocked by a firewall/proxy?"
+			Case 12030, 12031
+				$sPlain = "the connection to the server was interrupted"
+			Case 12152
+				$sPlain = "the server sent an invalid answer"
+			Case 12157, 12175
+				$sPlain = "the secure connection (TLS) could not be established"
+		EndSwitch
+		If $sPlain <> "" Then Return $sPlain & " (WinHTTP " & $iCode & ")"
+	EndIf
+	If $sDesc = "" Then $sDesc = "unknown COM error"
+	If $iRet <> 0 Then $sDesc &= " (0x" & Hex($iRet, 8) & ")"
+	Return $sDesc
+EndFunc   ;==>__ComErrorText
 
 ; ============================================================================
 ; _UnixTimeNow
@@ -10720,12 +10792,19 @@ Func _HttpPostForm($sUrl, $sBody, ByRef $iStatusCode)
 	$oHttp.SetRequestHeader("Content-Type", "application/x-www-form-urlencoded")
 	$oHttp.SetRequestHeader("User-Agent", $g_sAppName)
 	$oHttp.SetTimeouts($g_iHttpTimeoutMs, $g_iHttpTimeoutMs, $g_iHttpTimeoutMs, $g_iHttpTimeoutMs)
+	$g_sLastComError = ""
+	$g_sLastHttpError = ""
 	Local $hOpTimer = TimerInit()
 	$oHttp.Send($sBody)
 	Local $iSendErr = @error
 	_OpEnd($hOpTimer, "HTTPS request to", $sUrl)
 
-	If $iSendErr Then Return ""
+	If $iSendErr Then
+		; AC2: keep the reason for the caller's log line / notification
+		$g_sLastHttpError = $g_sLastComError
+		If $g_sLastHttpError = "" Then $g_sLastHttpError = "no answer from the server"
+		Return ""
+	EndIf
 
 	$iStatusCode = $oHttp.Status
 	Return $oHttp.ResponseText
