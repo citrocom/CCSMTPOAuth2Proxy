@@ -1253,7 +1253,15 @@ account, which affects normal operation just the same.
                            of the PC). Needs "Warning: main loop blocked
                            for" in Settings -> Advanced to be on.
   Proxy started / stopped  When the program starts and when it is ended
-                           via Exit.
+                           via Exit - and since v85 also when Windows
+                           shuts down, restarts (e.g. for an update) or
+                           the user signs out; the message names the
+                           reason. Windows allows only a few seconds for
+                           this: if the network is already gone at that
+                           moment, the message cannot be sent (it is not
+                           retried). A crash or a power cut cannot be
+                           reported this way - for that, use the
+                           heartbeat (section 15.5).
 
 "OK again" messages: when a problem that was reported is gone again (the
 account is signed in again, the token was renewed, an e-mail was

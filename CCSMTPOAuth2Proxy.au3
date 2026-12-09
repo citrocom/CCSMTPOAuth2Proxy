@@ -1,9 +1,10 @@
 ﻿#NoTrayIcon
 #Region ;**** Directives created by AutoIt3Wrapper_GUI ****
 #AutoIt3Wrapper_Icon=icons\default.ico
-#AutoIt3Wrapper_Res_Fileversion=1.0.0.66
+#AutoIt3Wrapper_Res_Comment=https://github.com/citrocom/CCSMTPOAuth2Proxy
+#AutoIt3Wrapper_Res_Fileversion=1.0.0.67
 #AutoIt3Wrapper_Res_Fileversion_AutoIncrement=y
-#AutoIt3Wrapper_Res_ProductVersion=1.0.0.66
+#AutoIt3Wrapper_Res_ProductVersion=1.0.0.67
 #AutoIt3Wrapper_Res_Description=CCSMTPOAuth2Proxy - SMTP-to-OAuth2 proxy
 #AutoIt3Wrapper_Res_ProductName=CCSMTPOAuth2Proxy
 #AutoIt3Wrapper_Res_CompanyName=CITRO Computer
@@ -22,7 +23,8 @@
 ; AA1 (v82): version info shown in the file properties, the Task Manager and
 ; the Windows Firewall prompt (before: AutoIt defaults "Aut2Exe", product
 ; version = AutoIt version, AutoIt copyright). Res_ProductVersion must be
-; raised together with Res_Fileversion for every new version.
+; raised together with Res_Fileversion for every new version. AD3 (v85):
+; Res_Comment = project address (file properties, "Comments").
 Opt("TrayMenuMode", 3)          ; 1 = no automatic default menu, 2 = no automatic checkmark on click
 Opt("TrayOnEventMode", 0)       ; use the TrayGetMsg() polling style
 Opt("MustDeclareVars", 1)       ; every variable must be explicitly Local/Global/Dim/Const'd before use
@@ -362,6 +364,8 @@ Global $g_oNotifyActiveInfo = ObjCreate("Scripting.Dictionary") ; "event|account
 Global $g_oNotifyRetries = ObjCreate("Scripting.Dictionary")    ; retry id -> dictionary: Due (TimerInit), DelayMs, Event, Title, Account, Text, Channels, Priority, Try, Key
 Global $g_iNotifyRetrySeq = 0
 Global $g_bShuttingDown = False      ; set by _Shutdown() - no new retries then
+Global $g_bShutdownDone = False      ; AD1: the shutdown routine (tray Exit or Windows session end) has run
+Global $g_hSessionWatchGui = 0       ; AD1: hidden window that receives WM_QUERYENDSESSION / WM_ENDSESSION
 Global Const $NOTIFY_MAX_TRIES = 3   ; first attempt + 2 retries (after 2 and 10 minutes)
 Global $g_hHeartbeatTimer = 0         ; 0 = ping at the next tick
 Global $g_sLastComError = ""          ; description of the last COM error (_ComErrorHandler())
@@ -470,6 +474,7 @@ Func _Main()
 		Next
 	EndIf
 	_NotifyLoadSettings() ; E1
+	_SessionWatchStart() ; AD1: Windows shutdown / restart / sign-out
 
 	_LoadAllListeners()
 	_StartAllListeners()
@@ -1568,8 +1573,117 @@ Func _Shutdown()
 	; E1: give the notification processes still running (normally just
 	; "Proxy stopped") a moment, so their result still reaches the log.
 	_NotifyWaitAll(3000)
+	$g_bShutdownDone = True ; AD1
 	LogFile($g_sAppName & " stopped.")
 EndFunc   ;==>_Shutdown
+
+; ============================================================================
+; _SessionWatchStart
+; ----------------------------------------------------------------------------
+; Description : AD1 (v85): makes the proxy notice when Windows ends the
+;               session (shutdown, restart - also an automatic restart by
+;               Windows Update - or sign-out). Until v84 Windows simply
+;               terminated the process: no "Proxy stopped" notification, no
+;               "stopped" line in the log. Creates a hidden window (Windows
+;               sends the end-of-session messages to top-level windows only)
+;               and registers handlers for WM_QUERYENDSESSION and
+;               WM_ENDSESSION; additionally an AutoIt exit function covers
+;               the case that AutoIt itself ends the script because of the
+;               session end (@exitMethod 3/4).
+; Parameters  : (none)
+; Returns     : (nothing)
+; ============================================================================
+Func _SessionWatchStart()
+	$g_hSessionWatchGui = GUICreate($g_sAppName & " session watcher", 1, 1, -100, -100, $WS_POPUP, $WS_EX_TOOLWINDOW)
+	GUIRegisterMsg($WM_QUERYENDSESSION, "_WM_QUERYENDSESSION")
+	GUIRegisterMsg($WM_ENDSESSION, "_WM_ENDSESSION")
+	OnAutoItExitRegister("_OnAutoItExit")
+	; Shut down as late as possible among the user's programs, so the
+	; notification still has a network (0x100 = lowest normal level).
+	DllCall("kernel32.dll", "bool", "SetProcessShutdownParameters", "dword", 0x100, "dword", 0)
+EndFunc   ;==>_SessionWatchStart
+
+; ============================================================================
+; _WM_QUERYENDSESSION
+; ----------------------------------------------------------------------------
+; Description : AD1: Windows asks whether the session may end. The proxy
+;               never prevents that (returns True), but registers a
+;               shutdown reason ("Sending the 'Proxy stopped'
+;               notification ...") so that Windows shows why the program
+;               needs a moment if the user is watching.
+; Parameters  : Standard GUIRegisterMsg() handler parameters.
+; Returns     : True (the session may end).
+; ============================================================================
+Func _WM_QUERYENDSESSION($hWnd, $iMsg, $wParam, $lParam)
+	#forceref $hWnd, $iMsg, $wParam, $lParam
+	If IsHWnd($g_hSessionWatchGui) Then DllCall("user32.dll", "bool", "ShutdownBlockReasonCreate", "hwnd", $g_hSessionWatchGui, _
+			"wstr", "Sending the 'Proxy stopped' notification ...")
+	Return True
+EndFunc   ;==>_WM_QUERYENDSESSION
+
+; ============================================================================
+; _WM_ENDSESSION
+; ----------------------------------------------------------------------------
+; Description : AD1: the session really ends ($wParam = True). Runs the
+;               short shutdown routine right here - after this handler
+;               returns, Windows may terminate the process at any time.
+; Parameters  : Standard GUIRegisterMsg() handler parameters; $lParam has
+;               the ENDSESSION_* flags (0x80000000 = sign-out, 0x1 = the
+;               restart manager closes the program, e.g. for an update).
+; Returns     : 0
+; ============================================================================
+Func _WM_ENDSESSION($hWnd, $iMsg, $wParam, $lParam)
+	#forceref $hWnd, $iMsg
+	If $wParam Then
+		Local $sWhy = "Windows is shutting down or restarting (e.g. for an update)"
+		If BitAND($lParam, 0x80000000) Then $sWhy = "the Windows user signed out"
+		If BitAND($lParam, 0x1) Then $sWhy = "Windows closed the program (restart manager, e.g. for an update)"
+		_ShutdownForWindows($sWhy)
+	ElseIf IsHWnd($g_hSessionWatchGui) Then
+		; the shutdown was cancelled (by another program or the user)
+		DllCall("user32.dll", "bool", "ShutdownBlockReasonDestroy", "hwnd", $g_hSessionWatchGui)
+	EndIf
+	Return 0
+EndFunc   ;==>_WM_ENDSESSION
+
+; ============================================================================
+; _OnAutoItExit
+; ----------------------------------------------------------------------------
+; Description : AD1: AutoIt exit function. If AutoIt itself ends the script
+;               because the session ends (@exitMethod 3 = sign-out,
+;               4 = shutdown) before _WM_ENDSESSION() ran, the shutdown
+;               routine runs here. Any other way of ending (tray Exit, which
+;               already ran _Shutdown(), or a script error) is left alone.
+; Parameters  : (none)
+; Returns     : (nothing)
+; ============================================================================
+Func _OnAutoItExit()
+	If $g_bShutdownDone Then Return
+	If @exitMethod = 3 Then _ShutdownForWindows("the Windows user signed out")
+	If @exitMethod = 4 Then _ShutdownForWindows("Windows is shutting down or restarting (e.g. for an update)")
+EndFunc   ;==>_OnAutoItExit
+
+; ============================================================================
+; _ShutdownForWindows
+; ----------------------------------------------------------------------------
+; Description : AD1: short shutdown when Windows ends the session - logs it,
+;               sends "Proxy stopped" with the reason and waits up to 4 s for
+;               the result (Windows usually allows about 5 s before it
+;               terminates programs). Connections and sockets are not
+;               closed one by one; Windows does that with the process. Runs
+;               only once.
+; Parameters  : $sWhy - Reason for the notification and the log.
+; Returns     : (nothing)
+; ============================================================================
+Func _ShutdownForWindows($sWhy)
+	If $g_bShutdownDone Then Return
+	$g_bShutdownDone = True
+	$g_bShuttingDown = True
+	LogFile("The Windows session is ending - " & $sWhy & ". Active connections: " & $g_oActiveConnections.Count & ".")
+	_NotifyEvent("stop", "", "The proxy was ended because " & $sWhy & ".")
+	_NotifyWaitAll(4000)
+	LogFile($g_sAppName & " stopped (Windows session end).")
+EndFunc   ;==>_ShutdownForWindows
 
 ; ============================================================================
 ; _GetScriptVersion

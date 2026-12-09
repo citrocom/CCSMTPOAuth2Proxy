@@ -5,6 +5,13 @@ in brackets the `#AutoIt3Wrapper_Res_Fileversion` (shown in the tray menu
 and the log). The open items and ideas are kept in the roadmap
 (README.txt, section 16).
 
+## v85 (1.0.0.67)
+- "Proxy stopped" is now also sent when Windows shuts down, restarts (e.g.
+  an automatic restart by Windows Update) or the user signs out - until
+  v84 Windows simply ended the program without notification and without a
+  "stopped" line in the log. The message and the log name the reason.
+- File properties: "Comments" shows the project address on GitHub.
+
 ## v84 (1.0.0.66)
 - Fix (v83): the normal end of a session (QUIT, the mail server answers
   221) was counted as "no connection to the mail server" - it could have
