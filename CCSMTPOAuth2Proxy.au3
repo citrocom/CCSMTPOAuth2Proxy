@@ -1,10 +1,9 @@
 ﻿#NoTrayIcon
 #Region ;**** Directives created by AutoIt3Wrapper_GUI ****
 #AutoIt3Wrapper_Icon=icons\default.ico
-#AutoIt3Wrapper_Res_Comment=https://github.com/citrocom/CCSMTPOAuth2Proxy
-#AutoIt3Wrapper_Res_Fileversion=1.0.0.67
+#AutoIt3Wrapper_Res_Fileversion=1.0.0.68
 #AutoIt3Wrapper_Res_Fileversion_AutoIncrement=y
-#AutoIt3Wrapper_Res_ProductVersion=1.0.0.67
+#AutoIt3Wrapper_Res_ProductVersion=1.0.0.68
 #AutoIt3Wrapper_Res_Description=CCSMTPOAuth2Proxy - SMTP-to-OAuth2 proxy
 #AutoIt3Wrapper_Res_ProductName=CCSMTPOAuth2Proxy
 #AutoIt3Wrapper_Res_CompanyName=CITRO Computer
@@ -23,8 +22,8 @@
 ; AA1 (v82): version info shown in the file properties, the Task Manager and
 ; the Windows Firewall prompt (before: AutoIt defaults "Aut2Exe", product
 ; version = AutoIt version, AutoIt copyright). Res_ProductVersion must be
-; raised together with Res_Fileversion for every new version. AD3 (v85):
-; Res_Comment = project address (file properties, "Comments").
+; raised together with Res_Fileversion for every new version. No
+; Res_Comment (v86): Explorer does not show "Comments" for .exe files.
 Opt("TrayMenuMode", 3)          ; 1 = no automatic default menu, 2 = no automatic checkmark on click
 Opt("TrayOnEventMode", 0)       ; use the TrayGetMsg() polling style
 Opt("MustDeclareVars", 1)       ; every variable must be explicitly Local/Global/Dim/Const'd before use
@@ -366,6 +365,9 @@ Global $g_iNotifyRetrySeq = 0
 Global $g_bShuttingDown = False      ; set by _Shutdown() - no new retries then
 Global $g_bShutdownDone = False      ; AD1: the shutdown routine (tray Exit or Windows session end) has run
 Global $g_hSessionWatchGui = 0       ; AD1: hidden window that receives WM_QUERYENDSESSION / WM_ENDSESSION
+Global $g_bNotifyInline = False      ; AE1: send notifications in THIS process (Windows session end) instead of a /notify process
+Global $g_oNotifyInlineP = 0         ; AE1: result collector while sending inline (see __NotifyOut())
+Global $g_iNotifyHttpTimeoutMs = 0   ; AE1: 0 = normal WinHTTP timeouts in __NotifyHttp(), otherwise this value for all four
 Global Const $NOTIFY_MAX_TRIES = 3   ; first attempt + 2 retries (after 2 and 10 minutes)
 Global $g_hHeartbeatTimer = 0         ; 0 = ping at the next tick
 Global $g_sLastComError = ""          ; description of the last COM error (_ComErrorHandler())
@@ -1666,12 +1668,13 @@ EndFunc   ;==>_OnAutoItExit
 ; ============================================================================
 ; _ShutdownForWindows
 ; ----------------------------------------------------------------------------
-; Description : AD1: short shutdown when Windows ends the session - logs it,
-;               sends "Proxy stopped" with the reason and waits up to 4 s for
-;               the result (Windows usually allows about 5 s before it
-;               terminates programs). Connections and sockets are not
-;               closed one by one; Windows does that with the process. Runs
-;               only once.
+; Description : AD1: short shutdown when Windows ends the session - logs it
+;               and sends "Proxy stopped" with the reason. AE1 (v86): sent
+;               directly in this process with 2.5 s timeouts per request
+;               (__NotifySendInline()) - Windows terminates the window-less
+;               /notify sender process at once, so in v85 the message was
+;               lost. Connections and sockets are not closed one by one;
+;               Windows does that with the process. Runs only once.
 ; Parameters  : $sWhy - Reason for the notification and the log.
 ; Returns     : (nothing)
 ; ============================================================================
@@ -1680,8 +1683,9 @@ Func _ShutdownForWindows($sWhy)
 	$g_bShutdownDone = True
 	$g_bShuttingDown = True
 	LogFile("The Windows session is ending - " & $sWhy & ". Active connections: " & $g_oActiveConnections.Count & ".")
+	$g_bNotifyInline = True
+	$g_iNotifyHttpTimeoutMs = 2500
 	_NotifyEvent("stop", "", "The proxy was ended because " & $sWhy & ".")
-	_NotifyWaitAll(4000)
 	LogFile($g_sAppName & " stopped (Windows session end).")
 EndFunc   ;==>_ShutdownForWindows
 
@@ -5534,6 +5538,11 @@ Func __NotifyQueue($sEvent, $sTitle, $sAccount, $sText, $sChannels, $sPriority, 
 	FileWrite($hFile, $sJob)
 	FileClose($hFile)
 
+	; AE1 (v86): when Windows ends the session, it terminates processes
+	; without a window at once - a /notify process would be killed before
+	; it has sent anything. So send right here, in this process.
+	If $g_bNotifyInline Then Return __NotifySendInline($sJobFile, $sEvent, $sAccount)
+
 	Local $sCmd = '"' & @ScriptFullPath & '" /notify "' & $sJobFile & '"'
 	If Not @Compiled Then $sCmd = '"' & @AutoItExe & '" "' & @ScriptFullPath & '" /notify "' & $sJobFile & '"'
 	Local $iPID = Run($sCmd, @ScriptDir, @SW_HIDE, $STDERR_CHILD)
@@ -5573,6 +5582,47 @@ Func __NotifyQueue($sEvent, $sTitle, $sAccount, $sText, $sChannels, $sPriority, 
 	LogFile("Notification queued (" & $sChannels & ", PID " & $iPID & $sTryText & "): " & $sWhat, $iLevel)
 	Return $iPID
 EndFunc   ;==>__NotifyQueue
+
+; ============================================================================
+; __NotifySendInline
+; ----------------------------------------------------------------------------
+; Description : AE1 (v86): sends a job in THIS process instead of starting a
+;               /notify process - used only while Windows ends the session
+;               (_ShutdownForWindows()), because Windows terminates the
+;               window-less sender process immediately. Short WinHTTP
+;               timeouts, no retries; the result lines go straight into the
+;               log (__NotifyOut() -> __NotifyLogLine()).
+; Parameters  : $sJobFile - The job file just written (read and deleted).
+;               $sEvent   - Event code (for the log prefix).
+;               $sAccount - Account (for the log prefix) or "".
+; Returns     : 1 if every channel worked, otherwise 0.
+; ============================================================================
+Func __NotifySendInline($sJobFile, $sEvent, $sAccount)
+	Local $oJob = __NotifyReadJob($sJobFile)
+	FileDelete($sJobFile)
+	If Not IsObj($oJob) Then
+		LogFile("Notification error: the job file " & $sJobFile & " could not be read back.")
+		Return 0
+	EndIf
+	Local $oP = ObjCreate("Scripting.Dictionary")
+	$oP.Item("Prefix") = $sEvent & __NotifyAccountSuffix($sAccount) & " | sent directly"
+	$oP.Item("Out") = ""
+	$oP.Item("OkChannels") = "|"
+	$oP.Item("LastError") = ""
+	LogFile("Notification sent directly (" & __NotifyJ($oJob, "Channels") & ", Windows session end): " & _
+			__NotifyJ($oJob, "Title") & " - " & __NotifyJ($oJob, "Text"))
+	$g_oNotifyInlineP = $oP
+	Local $aCh = StringSplit(__NotifyJ($oJob, "Channels"), ",")
+	Local $iFailed = 0, $i = 0
+	For $i = 1 To $aCh[0]
+		Local $sCh = StringStripWS($aCh[$i], 3)
+		If $sCh = "" Then ContinueLoop
+		If Not __NotifySendChannel($sCh, $oJob) Then $iFailed += 1
+	Next
+	$g_oNotifyInlineP = 0
+	If $iFailed > 0 Then Return 0
+	Return 1
+EndFunc   ;==>__NotifySendInline
 
 ; ============================================================================
 ; _NotifyTick
@@ -5945,6 +5995,10 @@ EndFunc   ;==>__NotifyJ
 ; Result line of the sender process for the main program (stderr, one line,
 ; marker "INF|", "LOG|" or "ERR|" - see __NotifyLogLine()).
 Func __NotifyOut($sKind, $sMsg)
+	If IsObj($g_oNotifyInlineP) Then ; AE1: sending inline - straight into the log
+		__NotifyLogLine($g_oNotifyInlineP, $sKind & "|" & $sMsg)
+		Return
+	EndIf
 	ConsoleWriteError($sKind & "|" & StringRegExpReplace($sMsg, "[\x00-\x1F]+", " ") & @LF)
 EndFunc   ;==>__NotifyOut
 
@@ -6067,7 +6121,11 @@ Func __NotifyHttp($sMethod, $sUrl, $vBody, $sContentType, $sAuth, ByRef $iStatus
 	If $sContentType <> "" Then $oHttp.SetRequestHeader("Content-Type", $sContentType)
 	$oHttp.SetRequestHeader("User-Agent", $g_sAppName)
 	If $sAuth <> "" Then $oHttp.SetRequestHeader("Authorization", $sAuth)
-	$oHttp.SetTimeouts(10000, 10000, 15000, 15000)
+	If $g_iNotifyHttpTimeoutMs > 0 Then ; AE1: short timeouts while Windows ends the session
+		$oHttp.SetTimeouts($g_iNotifyHttpTimeoutMs, $g_iNotifyHttpTimeoutMs, $g_iNotifyHttpTimeoutMs, $g_iNotifyHttpTimeoutMs)
+	Else
+		$oHttp.SetTimeouts(10000, 10000, 15000, 15000)
+	EndIf
 	If IsBinary($vBody) Then
 		$oHttp.Send($vBody)
 	Else
@@ -6128,7 +6186,8 @@ Func __NotifySendNtfy($oJob)
 	If $sToken <> "" Then $sAuth = "Bearer " & $sToken
 	Local $iStatus = 0, $sErr = ""
 	Local $sResp = __NotifyHttp("POST", $sServer, StringToBinary($sBody, 4), "application/json", $sAuth, $iStatus, $sErr)
-	Return __NotifyReport("ntfy", __NotifyUrlHost($sServer), $iStatus, $sErr, $sResp)
+	; AE2 (v86): the log names the topic as well, to compare it with the one subscribed in the app
+	Return __NotifyReport("ntfy", __NotifyUrlHost($sServer) & "/" & $sTopic, $iStatus, $sErr, $sResp)
 EndFunc   ;==>__NotifySendNtfy
 
 ; ============================================================================

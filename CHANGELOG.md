@@ -5,6 +5,15 @@ in brackets the `#AutoIt3Wrapper_Res_Fileversion` (shown in the tray menu
 and the log). The open items and ideas are kept in the roadmap
 (README.txt, section 16).
 
+## v86 (1.0.0.68)
+- Fix (v85): "Proxy stopped" at a Windows shutdown or restart was
+  recognised but never arrived - Windows terminates the separate sending
+  process at once. It is now sent directly by the proxy itself.
+- The ntfy result line in the log names the topic as well (e.g. "sent to
+  ntfy.sh/<topic>"), to compare it with the topic subscribed in the app.
+- The project address is no longer written into the file properties
+  ("Comments"): Windows Explorer does not show that field for .exe files.
+
 ## v85 (1.0.0.67)
 - "Proxy stopped" is now also sent when Windows shuts down, restarts (e.g.
   an automatic restart by Windows Update) or the user signs out - until
