@@ -5,6 +5,11 @@ in brackets the `#AutoIt3Wrapper_Res_Fileversion` (shown in the tray menu
 and the log). The open items and ideas are kept in the roadmap
 (README.txt, section 16).
 
+## Documentation (after v86)
+- README: known problem with ntfy.sh push messages (Firebase limit, many
+  messages lost from about minute 55 to 23 of every hour) - use Telegram
+  as the main channel for now.
+
 ## v86 (1.0.0.68)
 - Fix (v85): "Proxy stopped" at a Windows shutdown or restart was
   recognised but never arrived - Windows terminates the separate sending

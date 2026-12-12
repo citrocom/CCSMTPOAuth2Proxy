@@ -27,6 +27,13 @@ fresh, and relays the message over its own TLS connection.
   heartbeat for monitoring services (healthchecks.io, Uptime Kuma, ...)
 - Detailed, rotating log with selectable detail level
 
+> **Note on ntfy (as of December 2026):** ntfy.sh currently loses many push
+> messages during a recurring window of every hour (roughly minute 55 to
+> 23), caused by a Firebase limit - on the iPhone, every ntfy.sh message
+> takes this route. The messages are accepted (HTTP 200) and appear when
+> the app is opened, but no push arrives. Use Telegram as the main channel
+> for now. Details: [ntfy issue 2249](https://github.com/binwiederhier/ntfy/issues/2249)
+
 ## Screenshots
 
 <p align="center">

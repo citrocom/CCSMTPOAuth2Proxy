@@ -1330,6 +1330,18 @@ Problems are sent with high priority (the phone plays a sound even in
 "quiet" notification settings, depending on the app's settings), "OK
 again" and start/stop messages with normal priority.
 
+Known problem (as of December 2026) - ntfy.sh and the iPhone: ntfy.sh
+hands its push messages to Google Firebase, which passes them on to the
+phone (on the iPhone: to Apple's push service). Since November 2026
+Firebase drops a large part of these messages in a recurring window of
+every hour, roughly from minute 55 to minute 23 (UTC, i.e. :55 to :23
+German time as well). The proxy log then says "ntfy: sent to ntfy.sh/...
+(HTTP 200)" - ntfy.sh accepted the message - but no push arrives. The
+message is still on the server and shows up when the app is opened. A
+fix is planned by the ntfy developer; until then, use Telegram (15.2) as
+the main channel for important messages and ntfy only in addition.
+Details: https://github.com/binwiederhier/ntfy/issues/2249
+
 Protected topics (optional): if the messages should not be readable by
 anyone who guesses the topic, use your own ntfy server with user accounts
 or a reserved topic of a paid ntfy.sh plan. Create an access token in the
